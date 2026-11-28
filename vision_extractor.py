@@ -1,36 +1,72 @@
 """
-AI Vision Extractor using Google Gemini 2.0 Flash / Vision AI.
+AI Vision Extractor using Google Gemini Vision.
 Extracts expiry dates, bills, amounts, and medicine details from camera photos.
+
+If extraction fails (no API key, network error, unreadable date) the
+extractor returns ``None`` so the bot can ask the user to add the item
+manually — it never invents a due date.
 """
 
 import json
 import re
+from datetime import date
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
 from loguru import logger
-from datetime import datetime, date
 
 import config
+
+ALLOWED_CATEGORIES = {"bill", "medication", "food", "document", "general"}
+
+
+def _clean_json(raw_text: str) -> dict:
+    raw_text = re.sub(r"```(?:json)?", "", raw_text or "").strip()
+    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    if not match:
+        raise ValueError("no JSON object in model response")
+    return json.loads(match.group(0))
+
+
+def normalize_extraction(data: dict) -> Optional[Dict[str, Any]]:
+    """Validate and normalise the model's JSON. Returns None if the date is unusable."""
+    exp = str(data.get("expiry_date", "") or "").strip()
+    try:
+        exp_date = date.fromisoformat(exp)
+    except ValueError:
+        return None
+    category = str(data.get("category") or "General").strip().lower()
+    if category not in ALLOWED_CATEGORIES:
+        category = "general"
+    try:
+        amount = max(0.0, float(data.get("amount") or 0.0))
+    except (TypeError, ValueError):
+        amount = 0.0
+    return {
+        "title": (str(data.get("title") or "Unknown Item").strip() or "Unknown Item")[:200],
+        "category": category.title(),
+        "expiry_date": exp_date.isoformat(),
+        "amount": amount,
+        "notes": str(data.get("notes") or "").strip()[:500],
+    }
 
 
 class VisionExtractor:
     """Extracts structured item info from images using Gemini Vision."""
 
     @staticmethod
-    def extract_from_image(image_path: Path) -> Dict[str, Any]:
-        """Send image to Gemini Vision to detect bill/item name, category, and expiry date."""
+    def extract_from_image(image_path: Path) -> Optional[Dict[str, Any]]:
+        """Send image to Gemini Vision. Returns normalised data, or None if it could not be read."""
         if not config.GEMINI_API_KEY:
-            logger.warning("No GEMINI_API_KEY provided; using heuristic date parser fallback.")
-            return VisionExtractor._fallback_parse(image_path)
+            logger.warning("No GEMINI_API_KEY configured — photo extraction unavailable.")
+            return None
 
         try:
             from google import genai
             from google.genai import types
 
             client = genai.Client(api_key=config.GEMINI_API_KEY)
-            with open(image_path, "rb") as f:
-                img_bytes = f.read()
-
+            img_bytes = Path(image_path).read_bytes()
             image_part = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
 
             prompt = (
@@ -39,50 +75,18 @@ class VisionExtractor:
                 "{\n"
                 '  "title": "Clear concise name of the item, utility company, or medication",\n'
                 '  "category": "Bill" or "Medication" or "Food" or "Document",\n'
-                '  "expiry_date": "YYYY-MM-DD format (The due date or expiry/best before date)",\n'
+                '  "expiry_date": "YYYY-MM-DD format (The due date or expiry/best before date), or empty if not visible",\n'
                 '  "amount": Float amount if bill or 0.0,\n'
                 '  "notes": "Short notes like dosage instructions, account number, or storage"\n'
                 "}\n"
                 "Rules: If no explicit year is shown, infer the nearest future year based on today's date ("
                 + date.today().isoformat()
-                + "). Return ONLY JSON."
+                + "). If no date is visible, return an empty expiry_date. Return ONLY JSON."
             )
 
-            response = client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=[image_part, prompt]
-            )
-
-            raw_text = response.text or "{}"
-            # Extract json block if wrapped in backticks
-            raw_text = re.sub(r"```json|```", "", raw_text).strip()
-            data = json.loads(raw_text)
-
-            # Ensure valid expiry date format
-            exp = data.get("expiry_date", "")
-            if not re.match(r"^\d{4}-\d{2}-\d{2}$", exp):
-                data["expiry_date"] = (date.today() + datetime.timedelta(days=7)).isoformat()
-
-            return {
-                "title": data.get("title") or "Unknown Item",
-                "category": data.get("category") or "General",
-                "expiry_date": data.get("expiry_date"),
-                "amount": float(data.get("amount") or 0.0),
-                "notes": data.get("notes") or "",
-            }
+            response = client.models.generate_content(model=config.GEMINI_MODEL, contents=[image_part, prompt])
+            return normalize_extraction(_clean_json(response.text or "{}"))
 
         except Exception as e:
             logger.error(f"Gemini Vision extraction error: {e}")
-            return VisionExtractor._fallback_parse(image_path)
-
-    @staticmethod
-    def _fallback_parse(image_path: Path) -> Dict[str, Any]:
-        """Simple fallback if Gemini key is missing or offline."""
-        from datetime import date, timedelta
-        return {
-            "title": "Scanned Item",
-            "category": "Bill",
-            "expiry_date": (date.today() + timedelta(days=7)).isoformat(),
-            "amount": 0.0,
-            "notes": "Auto-scanned photo (Please verify details)",
-        }
+            return None
